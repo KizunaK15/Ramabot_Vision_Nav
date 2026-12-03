@@ -211,6 +211,7 @@ class HumanDetectorNode(Node):
                             rclpy.time.Time()
                         )
                         robot_pose = tf2_geometry_msgs.do_transform_pose_stamped(cam_pose, transform)
+                        robot_pose.pose.orientation.x = 0.0; robot_pose.pose.orientation.y = 0.0; robot_pose.pose.orientation.z = 0.0; robot_pose.pose.orientation.w = 1.0
                         robot_pose.pose.orientation.x = 0.0
                         robot_pose.pose.orientation.y = 0.0
                         robot_pose.pose.orientation.z = 0.0
