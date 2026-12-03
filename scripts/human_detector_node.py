@@ -38,7 +38,7 @@ class HumanDetectorNode(Node):
         self.sub_color = self.create_subscription(
             Image, '/camera/color/image_raw', self.color_callback, qos_profile_sensor_data)
         self.sub_depth_sim = self.create_subscription(
-            Image, '/camera/depth/image_raw', self.depth_callback, qos_profile_sensor_data)
+            Image, '/camera/realsense_d435/depth/image_raw', self.depth_callback, qos_profile_sensor_data)
         self.sub_depth_hw = self.create_subscription(
             Image, '/camera/depth/image_rect_raw', self.depth_callback, qos_profile_sensor_data)
         self.sub_info = self.create_subscription(
