@@ -1,7 +1,7 @@
 import os
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, RegisterEventHandler, SetEnvironmentVariable
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, RegisterEventHandler, SetEnvironmentVariable, TimerAction
 from launch.event_handlers import OnProcessExit
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
@@ -16,13 +16,19 @@ def generate_launch_description():
 
     gui_arg = DeclareLaunchArgument(
         'gui',
-        default_value='false',
-        description='Set true untuk membuka gzclient GUI, false untuk headless WSL'
+        default_value='true',
+        description='Buka Gazebo GUI (gzclient)'
     )
 
     gazebo_model_path = SetEnvironmentVariable(
         name='GAZEBO_MODEL_PATH',
-        value=[install_share_dir, ':', os.environ.get('GAZEBO_MODEL_PATH', '')]
+        value=[install_share_dir, ':', os.path.expanduser('~/.gazebo/models'), ':', os.environ.get('GAZEBO_MODEL_PATH', '')]
+    )
+
+    # Cegah Gazebo freeze saat mencari model ke server online
+    disable_online_db = SetEnvironmentVariable(
+        name='GAZEBO_MODEL_DATABASE_URI',
+        value=''
     )
 
     xacro_file = os.path.join(pkg_share, 'urdf', 'robot.urdf.xacro')
@@ -50,6 +56,23 @@ def generate_launch_description():
         executable='spawn_entity.py',
         arguments=['-topic', 'robot_description', '-entity', 'rama_navigation', '-z', '0.02'],
         output='screen'
+    )
+
+    # Spawn model manusia 2.2 meter di depan RAMABOT menghadap ke kamera D435
+    spawn_human = TimerAction(
+        period=4.0,
+        actions=[
+            Node(
+                package='gazebo_ros',
+                executable='spawn_entity.py',
+                arguments=[
+                    '-database', 'person_standing',
+                    '-entity', 'patient_human',
+                    '-x', '2.6', '-y', '0.0', '-z', '0.0', '-Y', '1.5708'
+                ],
+                output='screen'
+            )
+        ]
     )
 
     joint_broad_spawner = Node(
@@ -99,9 +122,11 @@ def generate_launch_description():
     return LaunchDescription([
         gui_arg,
         gazebo_model_path,
+        disable_online_db,
         node_robot_state_publisher,
         gazebo,
         spawn_entity,
+        spawn_human,
         delay_joint_broad,
         delay_diff_drive
     ])

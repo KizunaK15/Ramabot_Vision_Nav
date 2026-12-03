@@ -25,7 +25,7 @@ diff_cont:
 
     use_stamped_vel: false
     # TF odom -> base_footprint diambil alih oleh mcu_odometry_node (Encoder + IMU Fusion)
-    enable_odom_tf: false
+    enable_odom_tf: true
 
     linear.x.has_velocity_limits: true
     linear.x.max_velocity: 0.695

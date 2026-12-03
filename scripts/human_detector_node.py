@@ -211,6 +211,10 @@ class HumanDetectorNode(Node):
                             rclpy.time.Time()
                         )
                         robot_pose = tf2_geometry_msgs.do_transform_pose_stamped(cam_pose, transform)
+                        robot_pose.pose.orientation.x = 0.0
+                        robot_pose.pose.orientation.y = 0.0
+                        robot_pose.pose.orientation.z = 0.0
+                        robot_pose.pose.orientation.w = 1.0
                         self.pub_pose.publish(robot_pose)
                         self.publish_3d_marker(robot_pose)
                         self.last_label = f'Human: {z_cam:.2f}m (X:{robot_pose.pose.position.x:.2f}, Y:{robot_pose.pose.position.y:.2f})'
