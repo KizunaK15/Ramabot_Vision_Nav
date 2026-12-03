@@ -7,11 +7,10 @@ from geometry_msgs.msg import Twist
 class SimTopicRelay(Node):
     def __init__(self):
         super().__init__('sim_topic_relay')
-        self.pub_odom = self.create_publisher(Odometry, '/odom', 10)
-        self.pub_cmd = self.create_publisher(Twist, '/diff_cont/cmd_vel_unstamped', 10)
-        self.create_subscription(Odometry, '/diff_cont/odom', self.pub_odom.publish, 10)
-        self.create_subscription(Twist, '/cmd_vel', self.pub_cmd.publish, 10)
-        self.get_logger().info('SimTopicRelay (/diff_cont/odom <-> /odom & /cmd_vel) aktif.')
+        po = self.create_publisher(Odometry, '/odom', 10)
+        pc = self.create_publisher(Twist, '/diff_cont/cmd_vel_unstamped', 10)
+        self.create_subscription(Odometry, '/diff_cont/odom', po.publish, 10)
+        self.create_subscription(Twist, '/cmd_vel', pc.publish, 10)
 
 def main():
     rclpy.init()
