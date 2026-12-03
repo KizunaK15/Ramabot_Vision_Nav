@@ -60,5 +60,8 @@
         <visual name="vis"><geometry><box><size>0.6 1.2 0.8</size></box></geometry></visual>
       </link>
     </model>
+    <plugin name="gazebo_ros_state" filename="libgazebo_ros_state.so">
+      <ros><namespace>/gazebo</namespace></ros>
+    </plugin>
   </world>
 </sdf>

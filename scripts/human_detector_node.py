@@ -140,7 +140,7 @@ class HumanDetectorNode(Node):
             img_h, img_w = depth.shape
             for cnt in contours:
                 x, y, w, h = cv2.boundingRect(cnt)
-                if 45 <= h <= img_h * 0.95 and 15 <= w <= img_w * 0.45 and h > w * 1.3:
+                if 32 <= h <= img_h * 0.95 and 15 <= w <= img_w * 0.45 and h > w * 0.85:
                     area = w * h
                     if area > max_area:
                         max_area = area
