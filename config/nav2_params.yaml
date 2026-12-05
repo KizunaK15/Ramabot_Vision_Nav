@@ -147,7 +147,7 @@ local_costmap:
         z_voxels: 16
         max_obstacle_height: 1.8
         mark_threshold: 0
-        observation_sources: scan depth_points
+        observation_sources: scan
         scan:
           topic: /scan
           max_obstacle_height: 2.0

@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
+import os
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
+from sensor_msgs.msg import CompressedImage
+from ament_index_python.packages import get_package_share_directory
 from sensor_msgs.msg import Image, CameraInfo
 from geometry_msgs.msg import PoseStamped
 from visualization_msgs.msg import Marker
 from cv_bridge import CvBridge
 import cv2
 import numpy as np
+import onnxruntime as ort
 import tf2_ros
 import tf2_geometry_msgs
 
@@ -16,39 +20,64 @@ class HumanDetectorNode(Node):
     def __init__(self):
         super().__init__('human_detector_node')
 
+        self.conf_thresh = self.declare_parameter('conf_threshold', 0.55).value
+        self.nms_thresh = self.declare_parameter('nms_threshold', 0.45).value
+        self.min_dist = self.declare_parameter('min_distance', 0.45).value
+        self.max_dist = self.declare_parameter('max_distance', 4.00).value
+        self.min_height = self.declare_parameter('min_height', 0.25).value
+        self.max_height = self.declare_parameter('max_height', 1.85).value
+        # Parameter kalibrasi kedalaman empiris D435 (menghilangkan bias kuadratik jarak jauh)
+        self.depth_scale = float(self.declare_parameter('depth_scale', 0.895).value)
+        self.depth_offset = float(self.declare_parameter('depth_offset', -0.02).value)
+        self.input_size = 416
+
+        default_model = os.path.expanduser('~/ramabot_vision_ws/src/rama_navigation/models/yolov8n.onnx')
+        if not os.path.exists(default_model):
+            pkg_share = get_package_share_directory('rama_navigation')
+            default_model = os.path.join(pkg_share, 'models', 'yolov8n.onnx')
+        model_path = self.declare_parameter('model_path', default_model).value
+
+        if not os.path.exists(model_path):
+            self.get_logger().error(f'Model YOLOv8n tidak ditemukan di: {model_path}')
+            raise FileNotFoundError(model_path)
+
+        sess_opts = ort.SessionOptions()
+        sess_opts.intra_op_num_threads = 2
+        sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        self.session = ort.InferenceSession(
+            model_path, sess_options=sess_opts, providers=['CUDAExecutionProvider', 'CPUExecutionProvider']
+        )
+        self.input_name = self.session.get_inputs()[0].name
+
         self.bridge = CvBridge()
         self.latest_depth = None
+        self.frame_count = 0
         self.depth_received_logged = False
         self.fx = None
         self.fy = None
         self.cx = None
         self.cy = None
-        self.u_grid = None
-        self.v_grid = None
-        self.frame_count = 0
-        self.last_box = None
-        self.last_label = ''
-
-        self.hog = cv2.HOGDescriptor()
-        self.hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
 
         self.tf_buffer = tf2_ros.Buffer()
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
 
         self.sub_color = self.create_subscription(
-            Image, '/camera/color/image_raw', self.color_callback, qos_profile_sensor_data)
-        self.sub_depth_sim = self.create_subscription(
-            Image, '/camera/realsense_d435/depth/image_raw', self.depth_callback, qos_profile_sensor_data)
+            Image, '/camera/camera/color/image_raw', self.color_callback, QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST, depth=1))
+        self.sub_depth_aligned = self.create_subscription(
+            Image, '/camera/camera/aligned_depth_to_color/image_raw', self.depth_callback, QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST, depth=1))
         self.sub_depth_hw = self.create_subscription(
-            Image, '/camera/depth/image_rect_raw', self.depth_callback, qos_profile_sensor_data)
+            Image, '/camera/camera/depth/image_rect_raw', self.depth_callback, QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST, depth=1))
         self.sub_info = self.create_subscription(
-            CameraInfo, '/camera/color/camera_info', self.info_callback, qos_profile_sensor_data)
+            CameraInfo, '/camera/camera/color/camera_info', self.info_callback, QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST, depth=1))
 
         self.pub_pose = self.create_publisher(PoseStamped, '/human_detection/target_pose', 10)
         self.pub_debug = self.create_publisher(Image, '/human_detection/debug_image', 10)
+        self.pub_debug_comp = self.create_publisher(CompressedImage, '/human_detection/debug_image/compressed', 1)
         self.pub_marker = self.create_publisher(Marker, '/human_detection/marker', 10)
 
-        self.get_logger().info('Human Detector Node (Dual-Topic Depth + TF2 3D Filter) siap.')
+        self.get_logger().info(
+            f'YOLOv8n Detector aktif (scale={self.depth_scale}, offset={self.depth_offset}m, imgsz={self.input_size}).'
+        )
 
     def info_callback(self, msg: CameraInfo):
         if self.fx is None:
@@ -56,8 +85,6 @@ class HumanDetectorNode(Node):
             self.cx = msg.k[2]
             self.fy = msg.k[4]
             self.cy = msg.k[5]
-            h, w = msg.height, msg.width
-            self.u_grid, self.v_grid = np.meshgrid(np.arange(w), np.arange(h))
 
     def depth_callback(self, msg: Image):
         try:
@@ -75,78 +102,62 @@ class HumanDetectorNode(Node):
         except Exception as e:
             self.get_logger().warn(f'Gagal konversi depth image: {e}')
 
-    def quat_to_rot_matrix(self, q):
-        x, y, z, w = q.x, q.y, q.z, q.w
-        return np.array([
-            [1 - 2 * (y * y + z * z), 2 * (x * y - z * w),     2 * (x * z + y * w)],
-            [2 * (x * y + z * w),     1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
-            [2 * (x * z - y * w),     2 * (y * z + x * w),     1 - 2 * (x * x + y * y)]
-        ], dtype=np.float32)
+    def detect_yolov8_person(self, frame):
+        img_h, img_w = frame.shape[:2]
+        scale = min(self.input_size / img_w, self.input_size / img_h)
+        nw, nh = int(img_w * scale), int(img_h * scale)
+        resized = cv2.resize(frame, (nw, nh), interpolation=cv2.INTER_LINEAR)
 
-    def detect_human_box(self, frame):
-        scale_factor = 1.5
-        resized = cv2.resize(frame, (0, 0), fx=scale_factor, fy=scale_factor)
-        boxes, _ = self.hog.detectMultiScale(
-            resized, winStride=(4, 4), padding=(8, 8), scale=1.03, hitThreshold=-0.2
-        )
+        canvas = np.full((self.input_size, self.input_size, 3), 114, dtype=np.uint8)
+        pad_x = (self.input_size - nw) // 2
+        pad_y = (self.input_size - nh) // 2
+        canvas[pad_y:pad_y + nh, pad_x:pad_x + nw] = resized
+
+        rgb = cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB)
+        blob = np.transpose(rgb.astype(np.float32) / 255.0, (2, 0, 1))[None, ...]
+
+        outputs = self.session.run(None, {self.input_name: blob})[0]
+        preds = np.squeeze(outputs, axis=0).T
+        person_scores = preds[:, 4]
+        mask = person_scores >= self.conf_thresh
+        preds = preds[mask]
+        scores = person_scores[mask]
+
+        if len(preds) == 0:
+            return None, 0.0
+
+        boxes = []
+        confidences = []
+        for row, conf in zip(preds, scores):
+            cx, cy, w, h = row[0], row[1], row[2], row[3]
+            x1 = int(((cx - w / 2.0) - pad_x) / scale)
+            y1 = int(((cy - h / 2.0) - pad_y) / scale)
+            bw = int(w / scale)
+            bh = int(h / scale)
+            x1 = max(0, min(img_w - 1, x1))
+            y1 = max(0, min(img_h - 1, y1))
+            bw = max(1, min(img_w - x1, bw))
+            bh = max(1, min(img_h - y1, bh))
+            boxes.append([x1, y1, bw, bh])
+            confidences.append(float(conf))
+
+        indices = cv2.dnn.NMSBoxes(boxes, confidences, self.conf_thresh, self.nms_thresh)
+        if len(indices) == 0:
+            return None, 0.0
 
         best_box = None
-        max_area = 0
-        for (x, y, w, h) in boxes:
-            area = w * h
-            if area > max_area:
-                max_area = area
-                best_box = (
-                    int(x / scale_factor),
-                    int(y / scale_factor),
-                    int(w / scale_factor),
-                    int(h / scale_factor),
-                )
+        best_score = 0.0
+        max_metric = 0.0
+        for idx in indices.flatten():
+            x, y, w, h = boxes[idx]
+            conf = confidences[idx]
+            metric = (w * h) * conf
+            if metric > max_metric:
+                max_metric = metric
+                best_box = (x, y, w, h)
+                best_score = conf
 
-        if best_box is not None:
-            return best_box
-
-        if self.latest_depth is not None and self.u_grid is not None:
-            depth = np.nan_to_num(self.latest_depth, nan=0.0, posinf=0.0, neginf=0.0)
-            if depth.shape != self.u_grid.shape:
-                h, w = depth.shape
-                self.u_grid, self.v_grid = np.meshgrid(np.arange(w), np.arange(h))
-
-            x_cam = (self.u_grid - self.cx) * depth / self.fx
-            y_cam = (self.v_grid - self.cy) * depth / self.fy
-            z_cam = depth
-
-            try:
-                tf_base = self.tf_buffer.lookup_transform(
-                    'base_footprint', 'camera_depth_optical_frame', rclpy.time.Time()
-                )
-                R = self.quat_to_rot_matrix(tf_base.transform.rotation)
-                tz = tf_base.transform.translation.z
-                z_base = R[2, 0] * x_cam + R[2, 1] * y_cam + R[2, 2] * z_cam + tz
-            except Exception:
-                z_base = 0.20 - y_cam
-
-            valid = (depth > 0.4) & (depth < 4.2) & (z_base > 0.20) & (z_base < 1.95)
-            dx = np.abs(np.diff(depth, axis=1, prepend=depth[:, :1]))
-            dy = np.abs(np.diff(depth, axis=0, prepend=depth[:1, :]))
-            edges = (dx > 0.15) | (dy > 0.15)
-
-            fg_mask = np.where(valid & (~edges), 255, 0).astype(np.uint8)
-            kernel = np.ones((3, 3), np.uint8)
-            fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_OPEN, kernel)
-            fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_CLOSE, kernel)
-
-            contours, _ = cv2.findContours(fg_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            img_h, img_w = depth.shape
-            for cnt in contours:
-                x, y, w, h = cv2.boundingRect(cnt)
-                if 32 <= h <= img_h * 0.95 and 15 <= w <= img_w * 0.45 and h > w * 0.85:
-                    area = w * h
-                    if area > max_area:
-                        max_area = area
-                        best_box = (x, y, w, h)
-
-        return best_box
+        return best_box, best_score
 
     def publish_3d_marker(self, pose_stamped: PoseStamped):
         marker = Marker()
@@ -168,31 +179,41 @@ class HumanDetectorNode(Node):
         self.pub_marker.publish(marker)
 
     def color_callback(self, msg: Image):
+        self.frame_count += 1
+        if self.frame_count % 2 != 0:
+            return
         try:
             frame = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
         except Exception as e:
             self.get_logger().warn(f'Gagal konversi color image: {e}')
             return
 
-        self.frame_count += 1
-        if self.frame_count % 2 == 0 and self.latest_depth is not None and self.fx is not None:
-            best_box = self.detect_human_box(frame)
-            self.last_box = best_box
+        if self.latest_depth is not None and self.fx is not None:
+            best_box, conf = self.detect_yolov8_person(frame)
 
             if best_box is not None:
                 x, y, w, h = best_box
-                u = int(x + w / 2)
-                v = int(y + h / 2)
+                # Skala koordinat jika resolusi depth berbeda dari color
+                dh, dw = self.latest_depth.shape[:2]
+                fh, fw = frame.shape[:2]
+                sx, sy = dw / float(fw), dh / float(fh)
 
-                roi_u1 = max(0, u - 5)
-                roi_u2 = min(self.latest_depth.shape[1], u + 5)
-                roi_v1 = max(0, v - 8)
-                roi_v2 = min(self.latest_depth.shape[0], v + 8)
+                # Inti torso sempit (38%-62% lebar, 25%-55% tinggi) untuk menolak dinding belakang pada jarak >= 3m
+                roi_u1 = max(0, int((x + 0.38 * w) * sx))
+                roi_u2 = min(dw, max(roi_u1 + 2, int((x + 0.62 * w) * sx)))
+                roi_v1 = max(0, int((y + 0.25 * h) * sy))
+                roi_v2 = min(dh, max(roi_v1 + 2, int((y + 0.55 * h) * sy)))
+
                 depth_roi = self.latest_depth[roi_v1:roi_v2, roi_u1:roi_u2]
-                valid_depths = depth_roi[np.isfinite(depth_roi) & (depth_roi > 0.3) & (depth_roi < 5.0)]
+                valid_depths = depth_roi[np.isfinite(depth_roi) & (depth_roi > self.min_dist) & (depth_roi < self.max_dist)]
 
-                if len(valid_depths) > 0:
-                    z_cam = float(np.median(valid_depths))
+                if len(valid_depths) >= 8:
+                    # Persentil ke-20 (lower-quartile foreground) + koreksi kalibrasi D435
+                    z_raw = float(np.percentile(valid_depths, 20))
+                    z_cam = max(self.min_dist, z_raw * self.depth_scale + self.depth_offset)
+
+                    u = int(x + w / 2.0)
+                    v = int(y + h / 2.0)
                     x_cam = (u - self.cx) * z_cam / self.fx
                     y_cam = (v - self.cy) * z_cam / self.fy
 
@@ -206,33 +227,41 @@ class HumanDetectorNode(Node):
 
                     try:
                         transform = self.tf_buffer.lookup_transform(
-                            'base_footprint',
-                            'camera_depth_optical_frame',
-                            rclpy.time.Time()
+                            'base_footprint', 'camera_depth_optical_frame', rclpy.time.Time()
                         )
                         robot_pose = tf2_geometry_msgs.do_transform_pose_stamped(cam_pose, transform)
-                        robot_pose.pose.orientation.x = 0.0; robot_pose.pose.orientation.y = 0.0; robot_pose.pose.orientation.z = 0.0; robot_pose.pose.orientation.w = 1.0
                         robot_pose.pose.orientation.x = 0.0
                         robot_pose.pose.orientation.y = 0.0
                         robot_pose.pose.orientation.z = 0.0
                         robot_pose.pose.orientation.w = 1.0
-                        self.pub_pose.publish(robot_pose)
-                        self.publish_3d_marker(robot_pose)
-                        self.last_label = f'Human: {z_cam:.2f}m (X:{robot_pose.pose.position.x:.2f}, Y:{robot_pose.pose.position.y:.2f})'
+
+                        rx = robot_pose.pose.position.x
+                        rz = robot_pose.pose.position.z
+                        if self.min_dist <= rx <= self.max_dist and self.min_height <= rz <= self.max_height:
+                            self.pub_pose.publish(robot_pose)
+                            self.publish_3d_marker(robot_pose)
+                            label = f'Person ({conf:.2f}): {rx:.2f}m (Y:{robot_pose.pose.position.y:.2f})'
+                            cv2.rectangle(frame, (x, y), (x + w, y + h), (0, 255, 0), 2)
+                            cv2.rectangle(frame, (int(roi_u1 / sx), int(roi_v1 / sy)),
+                                          (int(roi_u2 / sx), int(roi_v2 / sy)), (255, 200, 0), 1)
+                            cv2.putText(frame, label, (max(4, x), max(18, y - 6)),
+                                        cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 255, 0), 2)
                     except Exception:
                         self.pub_pose.publish(cam_pose)
                         self.publish_3d_marker(cam_pose)
-                        self.last_label = f'Human: {z_cam:.2f}m'
 
-        if self.last_box is not None:
-            x, y, w, h = self.last_box
-            cv2.rectangle(frame, (x, y), (x + w, y + h), (0, 255, 0), 2)
-            cv2.putText(frame, self.last_label, (max(4, x - 20), max(16, y - 6)),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 255, 0), 1)
-
-        debug_msg = self.bridge.cv2_to_imgmsg(frame, encoding='bgr8')
-        debug_msg.header = msg.header
-        self.pub_debug.publish(debug_msg)
+        if self.pub_debug.get_subscription_count() > 0:
+            debug_msg = self.bridge.cv2_to_imgmsg(frame, encoding='bgr8')
+            debug_msg.header = msg.header
+            self.pub_debug.publish(debug_msg)
+        if self.pub_debug_comp.get_subscription_count() > 0:
+            ok, enc = cv2.imencode('.jpg', frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
+            if ok:
+                comp_msg = CompressedImage()
+                comp_msg.header = msg.header
+                comp_msg.format = 'jpeg'
+                comp_msg.data = enc.tobytes()
+                self.pub_debug_comp.publish(comp_msg)
 
 
 def main(args=None):
