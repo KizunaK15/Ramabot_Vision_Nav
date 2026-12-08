@@ -26,4 +26,7 @@ ament_package()
 
 install(PROGRAMS scripts/sim_topic_relay.py DESTINATION lib/${PROJECT_NAME})
 install(PROGRAMS scripts/human_follower_node.py
+  scripts/vision_direct_follower.py
+  scripts/baseline_lidar_follower.py
+  scripts/hybrid_vision_nav2_follower.py
   scripts/vision_eval_logger.py DESTINATION lib/${PROJECT_NAME})

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import math
+from collections import deque
 import rclpy
 from rclpy.node import Node
 from rclpy.action import ActionClient
@@ -29,12 +30,12 @@ class HumanNav2Follower(Node):
         self.declare_parameter('robot_frame', 'base_footprint')
         self.declare_parameter('standoff_distance', 1.15)
         self.declare_parameter('resume_hysteresis', 0.15)
-        self.declare_parameter('goal_update_threshold', 0.30)
-        self.declare_parameter('min_send_interval', 0.75)
-        self.declare_parameter('abort_cooldown', 1.2)
-        self.declare_parameter('target_timeout', 1.5)
-        self.declare_parameter('yaw_kp', 1.4)
-        self.declare_parameter('max_align_vel', 0.80)
+        self.declare_parameter('goal_update_threshold', 0.45)
+        self.declare_parameter('min_send_interval', 1.5)
+        self.declare_parameter('abort_cooldown', 1.0)
+        self.declare_parameter('target_timeout', 1.8)
+        self.declare_parameter('yaw_kp', 1.3)
+        self.declare_parameter('max_align_vel', 0.75)
         self.declare_parameter('yaw_deadband', 0.10)
 
         self.global_frame = self.get_parameter('global_frame').value
@@ -64,20 +65,20 @@ class HumanNav2Follower(Node):
         self.last_send_time = self.get_clock().now()
         self.last_abort_time = None
         self.current_goal_handle = None
+        self.goal_seq = 0
         self.goal_active = False
         self.in_standoff_zone = False
-        self.pose_rx_count = 0
+        self.dist_history = deque(maxlen=5)
 
         self.timer = self.create_timer(0.1, self.control_loop)
         self.get_logger().info(
-            f'HumanNav2Follower responsif aktif (standoff={self.d_standoff}m, '
+            f'HumanNav2Follower teroptimasi aktif (standoff={self.d_standoff}m, '
             f'shift={self.update_thresh}m, interval={self.min_interval}s).'
         )
 
     def target_callback(self, msg: PoseStamped):
         self.latest_target_msg = msg
         self.last_rx_time = self.get_clock().now()
-        self.pose_rx_count += 1
 
     def get_robot_pose(self):
         try:
@@ -106,7 +107,11 @@ class HumanNav2Follower(Node):
     def compute_standoff_goal(self, rx: float, ry: float, hx: float, hy: float):
         dx = hx - rx
         dy = hy - ry
-        dist = math.hypot(dx, dy)
+        raw_dist = math.hypot(dx, dy)
+        self.dist_history.append(raw_dist)
+        sorted_d = sorted(self.dist_history)
+        dist = sorted_d[len(sorted_d) // 2]
+
         yaw = math.atan2(dy, dx)
         ratio = max(0.0, (dist - self.d_standoff) / max(dist, 1e-3))
         gx = rx + dx * ratio
@@ -127,35 +132,47 @@ class HumanNav2Follower(Node):
     def send_nav2_goal(self, goal_pose: PoseStamped):
         if not self.nav_client.server_is_ready():
             return
+        self.goal_seq += 1
+        seq_id = self.goal_seq
+
         goal_msg = NavigateToPose.Goal()
         goal_msg.pose = goal_pose
         self.last_sent_goal_xy = (goal_pose.pose.position.x, goal_pose.pose.position.y)
         self.last_send_time = self.get_clock().now()
-        fut = self.nav_client.send_goal_async(goal_msg)
-        fut.add_done_callback(self.goal_response_cb)
+        self.goal_active = True
 
-    def goal_response_cb(self, future):
+        fut = self.nav_client.send_goal_async(goal_msg)
+        fut.add_done_callback(lambda f, sid=seq_id: self.goal_response_cb(f, sid))
+
+    def goal_response_cb(self, future, seq_id: int):
+        if seq_id != self.goal_seq:
+            return
         handle = future.result()
         if not handle.accepted:
             self.goal_active = False
             return
         self.current_goal_handle = handle
-        self.goal_active = True
-        handle.get_result_async().add_done_callback(self.goal_result_cb)
+        handle.get_result_async().add_done_callback(lambda f, sid=seq_id: self.goal_result_cb(f, sid))
 
-    def goal_result_cb(self, future):
+    def goal_result_cb(self, future, seq_id: int):
+        # Abaikan hasil dari goal lama yang sudah digantikan (preempted)
+        if seq_id != self.goal_seq:
+            return
         status = future.result().status
         self.goal_active = False
-        if status == GoalStatus.STATUS_ABORTED:
+        if status == GoalStatus.STATUS_SUCCEEDED:
+            self.get_logger().info('[NAV2_REACHED] Robot tiba di titik standoff target.')
+        elif status == GoalStatus.STATUS_ABORTED:
             self.last_abort_time = self.get_clock().now()
-            self.get_logger().warn('[NAV2_ABORTED] Jalur terblokir -> jeda 1.2s sebelum coba ulang.')
+            self.get_logger().warn('[NAV2_ABORTED] Jalur terblokir -> jeda 1.0s sebelum coba ulang.')
 
     def cancel_active_goal(self, reason: str):
+        self.goal_seq += 1
         if self.goal_active and self.current_goal_handle is not None:
             self.current_goal_handle.cancel_goal_async()
-            self.goal_active = False
-            self.last_sent_goal_xy = None
-            self.get_logger().info(reason)
+        self.goal_active = False
+        self.last_sent_goal_xy = None
+        self.get_logger().info(reason)
 
     def control_loop(self):
         now = self.get_clock().now()
@@ -165,6 +182,7 @@ class HumanNav2Follower(Node):
                 self.cancel_active_goal('[NO_TARGET] Target hilang -> Goal dibatalkan.')
                 self.publish_stop()
                 self.in_standoff_zone = False
+            self.dist_history.clear()
             return
 
         robot_pose = self.get_robot_pose()
@@ -178,7 +196,6 @@ class HumanNav2Follower(Node):
 
         threshold_dist = (self.d_standoff + self.resume_hyst) if self.in_standoff_zone else self.d_standoff
 
-        # 1. Mode Standoff (jarak dekat <= 1.15m): putar di tempat mengikuti arah target
         if dist <= threshold_dist:
             if not self.in_standoff_zone:
                 self.cancel_active_goal(f'[STANDOFF_HOLD] Jarak {dist:.2f}m -> Putar menghadap target.')
@@ -191,14 +208,12 @@ class HumanNav2Follower(Node):
 
         self.in_standoff_zone = False
 
-        # 2. Fast-Turn Assist: jika sudut target > 35 derajat dan belum ada goal aktif, putar cepat dulu
-        if not self.goal_active and abs(yaw_err) > 0.60:
+        if not self.goal_active and abs(yaw_err) > 0.65:
             cmd = Twist()
             cmd.angular.z = max(-self.max_align_vel, min(self.max_align_vel, self.yaw_kp * yaw_err))
             self.pub_cmd_vel.publish(cmd)
             return
 
-        # 3. Cooldown setelah aborted agar tidak spam Nav2 saat jalur terhalang
         if self.last_abort_time is not None:
             if (now - self.last_abort_time).nanoseconds * 1e-9 < self.abort_cooldown:
                 return

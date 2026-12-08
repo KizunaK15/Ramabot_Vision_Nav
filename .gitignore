@@ -9,3 +9,8 @@ __pycache__/
 build/
 install/
 log/
+__pycache__/
+*.pyc
+*.bag
+*.db3
+*.engine

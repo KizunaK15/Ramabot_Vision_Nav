@@ -3,6 +3,7 @@ from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, TimerAction
 from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
@@ -35,9 +36,10 @@ def generate_launch_description():
         ),
         launch_arguments={
             'align_depth.enable': 'true',
-            'pointcloud.enable': 'true',
+            'pointcloud.enable': 'false',
             'pointcloud.stream_filter': '0',
             'decimation_filter.enable': 'true',
+            'decimation_filter.filter_magnitude': '4',
             'rgb_camera.color_profile': '640x480x15',
             'depth_module.depth_profile': '640x480x15',
         }.items()
@@ -91,8 +93,8 @@ def generate_launch_description():
         actions=[
             Node(
                 package='rama_navigation',
-                executable='human_follower_node.py',
-                name='human_follower_node',
+                executable='hybrid_vision_nav2_follower.py',
+                name='hybrid_vision_nav2_follower',
                 output='screen',
             )
         ]
@@ -100,6 +102,7 @@ def generate_launch_description():
 
     dashboard = TimerAction(
         period=10.0,
+        condition=IfCondition(LaunchConfiguration('enable_dashboard')),
         actions=[
             Node(
                 package='rama_navigation',
@@ -114,6 +117,7 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('m5_port', default_value='/dev/m5stack'),
         DeclareLaunchArgument('lidar_port', default_value='/dev/rplidar'),
+        DeclareLaunchArgument('enable_dashboard', default_value='false'),
         bringup,
         realsense,
         slam,
